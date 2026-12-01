@@ -39,6 +39,7 @@ fall_detection/
 │   ├── build_dataset.py    # features -> windowed training CSV
 │   ├── train.py            # train/evaluate RandomForest
 │   ├── run_video.py        # command-line runner
+│   ├── voice.py            # optional TTS + mic + faster-whisper check
 │   └── download_model.py   # fetch the .task model
 └── tests/
     └── test_logic.py       # unit tests (no video required)
@@ -112,6 +113,11 @@ or download the annotated video, events CSV and features CSV. The page also
 shows torso-angle / hip-drop signals and before/at/after key frames for each
 fall.
 
+For the webcam demo, stand 2–3 m back so both shoulders **and hips** are in
+frame. The overlay shows **STEP BACK - HIPS NOT VISIBLE** until the torso is
+fully visible; without the hips the posture angle cannot be measured and the
+state stays `STANDING`.
+
 ---
 
 ## How it works (5 lines for the professor)
@@ -149,6 +155,46 @@ A fall is reported only when **all** of these hold:
 
 This makes a fast fall trigger, while sitting down or lying down slowly does
 not. A person must stand upright for 1 s before the track can trigger again.
+
+### Optional voice check
+
+Enable **Voice check before alerting** in the Streamlit sidebar to insert a
+`CHECKING` state between `LYING` and `ALERT`. The app speaks *"Are you okay?"*,
+records 5 seconds from the microphone, transcribes the answer with
+**faster-whisper (tiny.en)** and classifies it with keywords:
+
+- **fine / ok** → the alert is cancelled and the person stays in `LYING`;
+  no further check runs until they get up.
+- **help / a negative answer / silence / a technical failure** → `ALERT`.
+
+The feature is optional and self-contained in `src/voice.py`; the fall state
+machine never imports audio code. Install the extra packages only if you want
+to use it:
+
+```bash
+pip install faster-whisper sounddevice pyttsx3
+
+# Linux also needs the eSpeak NG speech engine:
+sudo pacman -S espeak-ng        # Arch / Omarchy
+sudo apt install espeak-ng      # Debian / Ubuntu
+sudo dnf install espeak-ng      # Fedora
+
+# macOS:
+brew install espeak-ng
+```
+
+On Windows, pyttsx3 uses the built-in SAPI5 voices, so no extra system
+package is needed. On Linux, the app calls the `espeak-ng` command directly
+when it is available and falls back to pyttsx3 otherwise. The sidebar warns
+with the exact install command if anything is missing.
+
+Test the prompt on its own with `python -m src.voice`. The first run
+downloads the `tiny.en` model (about 75 MB) and caches it for later.
+
+If the transcript is empty, check the microphone level. A clipped input
+(peaks near 1.0 even in silence) makes Whisper's voice detection drop the
+whole recording; lower the mic boost or capture volume in `alsamixer` or
+`pavucontrol`, then try again.
 
 ---
 

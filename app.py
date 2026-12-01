@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src import voice
 from src.annotate import draw_skeleton
 from src.config import (
     DEFAULT_FPS,
@@ -26,6 +27,7 @@ from src.config import (
     MAX_FRAME_WIDTH,
 )
 from src.fall_logic import FallDetector, Params, State
+from src.features import body_visible
 from src.pipeline import target_size
 from src.pose_estimator import PoseEstimator
 
@@ -35,9 +37,11 @@ STATE_COLORS = {
     State.STANDING: (70, 200, 70),
     State.FALLING: (0, 180, 255),
     State.LYING: (0, 140, 255),
+    State.CHECKING: (0, 215, 255),
     State.ALERT: (0, 0, 255),
 }
 ROW_COLUMNS = ("t", "torso_angle", "hip_drop_speed", "state")
+VOICE_COLUMNS = ("time_s", "transcript", "answer")
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -47,6 +51,7 @@ class RunResult:
 
     rows: pd.DataFrame
     events: pd.DataFrame
+    voice_checks: pd.DataFrame
     frames: int
     duration_s: float
     last_state: State
@@ -69,12 +74,17 @@ def _draw(
     if landmarks is not None:
         draw_skeleton(canvas, landmarks, color)
 
-    text = f"{state.value.upper()}  t={t:.1f}s"
-    (tw, th), _ = cv2.getTextSize(text, FONT, 0.6, 2)
-    cv2.rectangle(canvas, (6, 6), (tw + 18, th + 16), (0, 0, 0), -1)
-    cv2.putText(
-        canvas, text, (12, th + 9), FONT, 0.6, color, 2, cv2.LINE_AA
-    )
+    def label(text: str, y: int, scale: float, color: tuple[int, int, int]) -> int:
+        (tw, th), _ = cv2.getTextSize(text, FONT, scale, 2)
+        cv2.rectangle(canvas, (6, y - th - 8), (tw + 18, y + 8), (0, 0, 0), -1)
+        cv2.putText(canvas, text, (12, y), FONT, scale, color, 2, cv2.LINE_AA)
+        return y + th + 16
+
+    y = label(f"{state.value.upper()}  t={t:.1f}s", 34, 0.6, color)
+    if landmarks is None:
+        label("NO PERSON", y + 10, 0.55, (0, 0, 255))
+    elif not body_visible(landmarks):
+        label("STEP BACK - HIPS NOT VISIBLE", y + 10, 0.55, (0, 0, 255))
 
     if state is State.ALERT:
         cv2.rectangle(canvas, (0, 0), (width - 1, height - 1), (0, 0, 255), 6)
@@ -106,12 +116,14 @@ def _result(
     last_state: State,
     params: Params,
     signature: tuple,
+    voice_rows: list[dict] | None = None,
 ) -> RunResult:
     return RunResult(
         rows=pd.DataFrame(rows, columns=ROW_COLUMNS),
         events=pd.DataFrame(
             events, columns=("time_s", "torso_angle_deg", "hip_drop_speed")
         ),
+        voice_checks=pd.DataFrame(voice_rows or [], columns=VOICE_COLUMNS),
         frames=frames,
         duration_s=duration_s,
         last_state=last_state,
@@ -121,12 +133,43 @@ def _result(
     )
 
 
+def _voice_check(
+    detector: FallDetector,
+    t: float,
+    alert_ph,
+    voice_ph,
+) -> dict:
+    """Ask, listen and resolve a CHECKING state; returns a log row."""
+    alert_ph.warning("🟡 CHECKING — asking if you are okay...")
+    try:
+        result = voice.check_person()
+    except Exception as exc:  # noqa: BLE001 - keep the video loop alive
+        result = voice.VoiceResult(voice.Answer.UNKNOWN, error=str(exc))
+
+    detector.resolve_check(result.okay, t)
+    if result.error:
+        voice_ph.error(f"Voice check failed: {result.error}")
+    elif result.transcript:
+        voice_ph.info(
+            f"🗣️ Heard “{result.transcript}” → {result.answer.value.upper()}"
+        )
+    else:
+        voice_ph.info("🗣️ No answer heard → ALERT")
+
+    return {
+        "time_s": round(t, 2),
+        "transcript": result.transcript,
+        "answer": result.answer.value,
+    }
+
+
 def _run_video(
     source: Path,
     params: Params,
     stride: int,
     frame_ph,
     alert_ph,
+    voice_ph,
     progress,
     signature: tuple,
 ) -> RunResult:
@@ -144,9 +187,11 @@ def _run_video(
     estimator = PoseEstimator(DEFAULT_POSE_MODEL)
     rows: list[dict] = []
     events: list[dict] = []
+    voice_rows: list[dict] = []
     frames = 0
     last_draw = 0.0
     last: tuple[np.ndarray, np.ndarray | None, State, float] | None = None
+    last_features: dict[str, float] = {}
 
     try:
         frame_idx = 0
@@ -170,10 +215,16 @@ def _run_video(
             else:
                 state, features = detector.state, {}
 
+            if state is State.CHECKING:
+                voice_rows.append(_voice_check(detector, t, alert_ph, voice_ph))
+                state = detector.state
+
             rows.append(_row(t, features, state))
             if state is State.ALERT and detector.alert_time == t:
                 events.append(_event(t, features))
             frames += 1
+            if features:
+                last_features = features
             last = (frame, landmarks, state, t)
 
             now = time.perf_counter()
@@ -198,6 +249,19 @@ def _run_video(
         estimator.close()
 
     if last is not None:
+        before = detector.state
+        last_t = last[3]
+        detector.finalize(last_t)
+        if detector.state is State.CHECKING:
+            voice_rows.append(_voice_check(detector, last_t, alert_ph, voice_ph))
+        state = detector.state
+        if state is State.ALERT and before is not State.ALERT:
+            # The clip ended while the person was still down.
+            events.append(_event(last_t, last_features))
+            alert_ph.error("🚨 ALERT — fall detected")
+        elif state is not State.ALERT:
+            alert_ph.empty()
+        last = (last[0], last[1], state, last_t)
         annotated = _draw(*last)
         frame_ph.image(
             cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), width="stretch"
@@ -211,6 +275,7 @@ def _run_video(
         detector.state,
         params,
         signature,
+        voice_rows=voice_rows,
     )
 
 
@@ -221,6 +286,7 @@ def _run_webcam(
     stride: int,
     frame_ph,
     alert_ph,
+    voice_ph,
 ) -> RunResult:
     capture = cv2.VideoCapture(index, cv2.CAP_DSHOW)
     if not capture.isOpened():
@@ -241,10 +307,13 @@ def _run_webcam(
     estimator = PoseEstimator(DEFAULT_POSE_MODEL)
     rows: list[dict] = []
     events: list[dict] = []
+    voice_rows: list[dict] = []
     frames = 0
     last_draw = 0.0
     started = time.perf_counter()
     state = State.STANDING
+    last_t = 0.0
+    last_features: dict[str, float] = {}
 
     try:
         frame_idx = 0
@@ -268,10 +337,17 @@ def _run_webcam(
             else:
                 state, features = detector.state, {}
 
+            if state is State.CHECKING:
+                voice_rows.append(_voice_check(detector, t, alert_ph, voice_ph))
+                state = detector.state
+
             rows.append(_row(t, features, state))
             if state is State.ALERT and detector.alert_time == t:
                 events.append(_event(t, features))
             frames += 1
+            last_t = t
+            if features:
+                last_features = features
 
             now = time.perf_counter()
             if now - last_draw >= 0.05:
@@ -289,6 +365,18 @@ def _run_webcam(
         capture.release()
         estimator.close()
 
+    before = detector.state
+    detector.finalize(last_t)
+    if detector.state is State.CHECKING:
+        voice_rows.append(_voice_check(detector, last_t, alert_ph, voice_ph))
+    state = detector.state
+    if state is State.ALERT and before is not State.ALERT:
+        # The run ended while the person was still down.
+        events.append(_event(last_t, last_features))
+        alert_ph.error("🚨 ALERT — fall detected")
+    elif state is not State.ALERT:
+        alert_ph.empty()
+
     duration = time.perf_counter() - started
     return _result(
         rows,
@@ -298,6 +386,7 @@ def _run_webcam(
         detector.state,
         params,
         ("webcam", index, params, stride, max_seconds),
+        voice_rows=voice_rows,
     )
 
 
@@ -311,8 +400,15 @@ def _display(result: RunResult) -> None:
 
     if result.last_state is State.ALERT:
         st.error("🚨 ALERT — a person is down")
+    elif result.last_state is State.CHECKING:
+        st.warning("🟡 A fall is waiting for the voice check.")
     elif not result.events.empty:
         st.warning("A fall was detected earlier in the clip.")
+    elif result.last_state is State.LYING:
+        st.info(
+            "The person is lying down, but no alert was raised "
+            "(a fine answer cancelled it, or the clip ended too soon)."
+        )
     else:
         st.success("No fall detected.")
 
@@ -321,6 +417,11 @@ def _display(result: RunResult) -> None:
         st.info("No events.")
     else:
         st.dataframe(result.events, hide_index=True, width="stretch")
+
+    voice_checks = getattr(result, "voice_checks", None)
+    if voice_checks is not None and not voice_checks.empty:
+        st.markdown("### Voice checks")
+        st.dataframe(voice_checks, hide_index=True, width="stretch")
 
     st.markdown("### Signals")
     chart = result.rows.set_index("t")
@@ -354,10 +455,45 @@ with st.sidebar:
     webcam_seconds = st.slider("Webcam duration (s)", 5, 60, 20, 5)
 
     st.divider()
+    voice_missing = voice.missing_dependencies()
+    voice_ready = not voice_missing
+    voice_check = st.checkbox(
+        "Voice check before alerting",
+        value=False,
+        help="Ask 'Are you okay?', record 5 s and transcribe the answer "
+        "with faster-whisper (tiny.en). A fine/ok answer cancels the alert.",
+    )
+    if voice_check and not voice_ready:
+        st.warning(
+            "Voice check is missing: " + ", ".join(voice_missing)
+        )
+        hint = voice.install_hint(voice_missing)
+        if hint:
+            st.caption(hint)
+
+    if voice_ready:
+        if st.button(
+            "Test voice check",
+            help="Ask 'Are you okay?' and record 5 s, without running a fall.",
+        ):
+            with st.spinner("Asking 'Are you okay?' and recording 5 s..."):
+                result = voice.check_person()
+            if result.error:
+                st.error(f"Voice check failed: {result.error}")
+            elif result.transcript:
+                st.info(
+                    f"🗣️ Heard “{result.transcript}” → "
+                    f"{result.answer.value.upper()}"
+                )
+            else:
+                st.info("🗣️ No answer heard → would ALERT")
+
+    st.divider()
     st.caption(
         "A fall starts when the hips drop faster than the threshold and the "
         "torso becomes horizontal within the fall window. The alert fires "
-        "after the person stays lying still."
+        "after the person stays lying still; with the voice check on, the "
+        "app asks whether they are okay first."
     )
 
 # ------------------------------------------------------------------- main
@@ -378,6 +514,7 @@ base_params = Params(
     fall_window_s=fall_window,
     stillness_s=stillness,
     recover_s=recover,
+    voice_check=voice_check and voice_ready,
 )
 
 if source == "Upload video":
@@ -418,6 +555,7 @@ if source == "Upload video":
             params = replace(base_params, frame_size=(width, height))
             frame_ph = st.empty()
             alert_ph = st.empty()
+            voice_ph = st.empty()
             progress = st.progress(0.0, text="Starting pose estimation...")
             try:
                 with st.spinner("Processing frames..."):
@@ -427,6 +565,7 @@ if source == "Upload video":
                         stride,
                         frame_ph,
                         alert_ph,
+                        voice_ph,
                         progress,
                         signature,
                     )
@@ -457,6 +596,7 @@ else:
         )
         frame_ph = st.empty()
         alert_ph = st.empty()
+        voice_ph = st.empty()
         try:
             with st.spinner("Reading from the camera..."):
                 result = _run_webcam(
@@ -466,6 +606,7 @@ else:
                     stride,
                     frame_ph,
                     alert_ph,
+                    voice_ph,
                 )
         except Exception as exc:  # noqa: BLE001 - show any runtime error
             st.error(f"Webcam failed: {exc}")

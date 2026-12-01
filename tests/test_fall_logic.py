@@ -63,6 +63,28 @@ def run(
     return states, times
 
 
+def wide_skeleton(angle: float, hip_y: float) -> np.ndarray:
+    """Foreshortened lying pose: small 2D torso angle, wide landmark bbox."""
+    lm = skeleton(angle, hip_y)
+    for idx, x in ((25, 0.20), (26, 0.80), (27, 0.05), (28, 0.95)):
+        lm[idx] = [x, 0.88, 0.0, 0.9]
+    return lm
+
+
+def run_wide(
+    detector: FallDetector, poses: list[tuple[float, float]], start_t: float = 0.0
+) -> tuple[list[State], list[float]]:
+    """Like :func:`run`, but with the foreshortened lying skeleton."""
+    states: list[State] = []
+    times: list[float] = []
+    for i, (angle, hip_y) in enumerate(poses):
+        t = start_t + i * DT
+        state, _ = detector.update(t, wide_skeleton(angle, hip_y))
+        states.append(state)
+        times.append(t)
+    return states, times
+
+
 def fast_fall() -> list[tuple[float, float]]:
     """Stand, then drop to the floor in about 0.3 s while going horizontal."""
     poses = [(0.0, 0.45)] * 10
@@ -134,6 +156,37 @@ class FallLogicTests(unittest.TestCase):
         self.assertIsNone(detector.alert_time)
         self.assertEqual(states[-1], State.STANDING)
 
+    def test_foreshortened_lying_stays_lying(self) -> None:
+        # Lying towards the camera keeps the 2D torso angle small, but the
+        # wide bbox must stop the machine from treating it as standing up.
+        detector = FallDetector()
+        poses = [(0.0, 0.45)] * 10
+        poses += [(10.0, 0.45 + 0.05 * i) for i in range(1, 9)]
+        poses += [(10.0, 0.85)] * 80
+        states, _ = run_wide(detector, poses)
+
+        self.assertIn(State.FALLING, states)
+        self.assertIn(State.LYING, states)
+        lying_idx = states.index(State.LYING)
+        self.assertNotIn(State.STANDING, states[lying_idx:])
+        self.assertIn(State.ALERT, states)
+
+    def test_small_pose_jitter_does_not_reset_stillness(self) -> None:
+        # Real landmarks wobble by a degree or two. A raw per-frame angle
+        # rate sees that as 50 deg/s and never lets the 2 s timer run.
+        detector = FallDetector()
+        poses = [(0.0, 0.45)] * 10
+        poses += [(10.0, 0.45 + 0.05 * i) for i in range(1, 9)]
+        jitter = (20.0, 20.0, 22.0, 22.0)
+        poses += [(jitter[i % len(jitter)], 0.85) for i in range(100)]
+        states, times = run_wide(detector, poses)
+
+        self.assertIn(State.LYING, states)
+        self.assertIn(State.ALERT, states)
+        lying_idx = states.index(State.LYING)
+        alert_idx = states.index(State.ALERT)
+        self.assertLessEqual(times[alert_idx] - times[lying_idx], 3.0)
+
     def test_moving_on_the_floor_alerts_at_eight_seconds(self) -> None:
         # Fidgeting keeps the stillness timer from running, so the hard cap
         # applies instead of the 2 s rule.
@@ -184,6 +237,126 @@ class FallLogicTests(unittest.TestCase):
         run(loose, poses)
         run(strict, poses)
         self.assertLess(loose.alert_time, strict.alert_time)
+
+
+class FinalizeTests(unittest.TestCase):
+    """A clip that ends with the person down still raises an alert."""
+
+    def test_clip_ending_while_lying_alerts(self) -> None:
+        detector = FallDetector()
+        states, times = run(detector, fast_fall() + [(85.0, 0.85)] * 20)
+        self.assertEqual(states[-1], State.LYING)
+        self.assertIsNone(detector.alert_time)
+
+        self.assertEqual(detector.finalize(times[-1] + DT), State.ALERT)
+        self.assertEqual(detector.alert_count, 1)
+
+    def test_short_lying_spell_does_not_alert(self) -> None:
+        detector = FallDetector()
+        states, times = run(detector, fast_fall() + [(85.0, 0.85)] * 3)
+        self.assertEqual(states[-1], State.LYING)
+        self.assertEqual(detector.finalize(times[-1] + DT), State.LYING)
+        self.assertIsNone(detector.alert_time)
+
+    def test_finalize_is_a_no_op_when_standing(self) -> None:
+        detector = FallDetector()
+        run(detector, [(0.0, 0.45)] * 20)
+        self.assertEqual(detector.finalize(1.0), State.STANDING)
+
+    def test_finalize_with_voice_check_asks_first(self) -> None:
+        detector = FallDetector(Params(voice_check=True))
+        _, times = run(detector, fast_fall() + [(85.0, 0.85)] * 20)
+        t = times[-1] + DT
+
+        self.assertEqual(detector.finalize(t), State.CHECKING)
+        self.assertIsNone(detector.alert_time)
+        self.assertEqual(detector.resolve_check(False, t + DT), State.ALERT)
+
+
+class VoiceCheckStateTests(unittest.TestCase):
+    """CHECKING sits between LYING and ALERT when the voice check is on."""
+
+    def test_default_machine_alerts_without_checking(self) -> None:
+        detector = FallDetector()
+        states, _ = run(detector, fast_fall() + [(85.0, 0.85)] * 80)
+        self.assertNotIn(State.CHECKING, states)
+        self.assertIn(State.ALERT, states)
+
+    def test_voice_check_enters_checking_instead_of_alert(self) -> None:
+        detector = FallDetector(Params(voice_check=True))
+        states, _ = run(detector, fast_fall() + [(85.0, 0.85)] * 80)
+
+        self.assertIn(State.LYING, states)
+        self.assertIn(State.CHECKING, states)
+        self.assertNotIn(State.ALERT, states)
+        self.assertIsNone(detector.alert_time)
+        self.assertEqual(states[-1], State.CHECKING)
+
+    def test_fine_answer_cancels_the_alert(self) -> None:
+        detector = FallDetector(Params(voice_check=True))
+        states, times = run(detector, fast_fall() + [(85.0, 0.85)] * 80)
+        self.assertEqual(states[-1], State.CHECKING)
+
+        t = times[-1] + DT
+        self.assertEqual(detector.resolve_check(True, t), State.LYING)
+        self.assertIsNone(detector.alert_time)
+        self.assertEqual(detector.alert_count, 0)
+
+        # Staying on the floor after "fine" must not ask or alert again.
+        states, _ = run(detector, [(85.0, 0.85)] * 125, start_t=t + DT)
+        self.assertNotIn(State.CHECKING, states)
+        self.assertNotIn(State.ALERT, states)
+
+    def test_finalize_respects_a_fine_answer(self) -> None:
+        detector = FallDetector(Params(voice_check=True))
+        _, times = run(detector, fast_fall() + [(85.0, 0.85)] * 80)
+        t = times[-1] + DT
+        detector.resolve_check(True, t)
+
+        self.assertEqual(detector.finalize(t + 1.0), State.LYING)
+        self.assertIsNone(detector.alert_time)
+
+    def test_help_or_no_answer_raises_the_alert(self) -> None:
+        detector = FallDetector(Params(voice_check=True))
+        states, times = run(detector, fast_fall() + [(85.0, 0.85)] * 80)
+        self.assertEqual(states[-1], State.CHECKING)
+
+        t = times[-1] + DT
+        self.assertEqual(detector.resolve_check(False, t), State.ALERT)
+        self.assertEqual(detector.alert_time, t)
+        self.assertEqual(detector.alert_count, 1)
+
+    def test_check_rearms_after_getting_up(self) -> None:
+        detector = FallDetector(Params(voice_check=True))
+        _, times = run(detector, fast_fall() + [(85.0, 0.85)] * 80)
+        t = times[-1] + DT
+        detector.resolve_check(True, t)
+
+        start = t + DT
+        up_states, _ = run(detector, [(5.0, 0.45)] * 20, start_t=start)
+        self.assertEqual(up_states[-1], State.STANDING)
+
+        states, _ = run(
+            detector,
+            fast_fall() + [(85.0, 0.85)] * 80,
+            start_t=start + 20 * DT,
+        )
+        self.assertIn(State.CHECKING, states)
+        self.assertNotIn(State.ALERT, states)
+
+    def test_getting_up_while_checking_ends_the_check(self) -> None:
+        detector = FallDetector(Params(voice_check=True))
+        _, times = run(detector, fast_fall() + [(85.0, 0.85)] * 80)
+
+        start = times[-1] + DT
+        states, _ = run(detector, [(5.0, 0.45)] * 20, start_t=start)
+        self.assertEqual(states[-1], State.STANDING)
+
+        # A late resolve call is a no-op once recovery already won.
+        self.assertEqual(
+            detector.resolve_check(False, start + 20 * DT), State.STANDING
+        )
+        self.assertIsNone(detector.alert_time)
 
 
 if __name__ == "__main__":

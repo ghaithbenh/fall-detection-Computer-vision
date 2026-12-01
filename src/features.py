@@ -27,6 +27,21 @@ L_HIP, R_HIP = 23, 24
 L_KNEE, R_KNEE = 25, 26
 L_ANKLE, R_ANKLE = 27, 28
 
+# Shoulders and hips are the minimum needed to measure the torso.
+BODY_LANDMARKS: tuple[int, ...] = (L_SHOULDER, R_SHOULDER, L_HIP, R_HIP)
+BODY_VISIBILITY_THR = 0.4
+
+
+def body_visible(
+    landmarks: np.ndarray,
+    threshold: float = BODY_VISIBILITY_THR,
+) -> bool:
+    """True when both shoulders and hips are visible enough to measure a torso."""
+    lm = np.asarray(landmarks, dtype=np.float32)
+    if lm.ndim != 2 or lm.shape[0] <= max(BODY_LANDMARKS) or lm.shape[1] < 4:
+        return False
+    return bool(np.all(lm[list(BODY_LANDMARKS), 3] >= threshold))
+
 
 def _joint_angle(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
     """Angle at joint b in degrees (180 = straight limb)."""

@@ -1,16 +1,43 @@
 # Virtual environments
 venv/
-.venv/
+.venv*/
+env/
 
-# Python caches
+# Python caches and build artifacts
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+
+# Test / coverage artifacts
+.coverage
+.coverage.*
+htmlcov/
+
+# Local config and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local tool state
+.freebuff/
 
 # Datasets and raw videos (download separately)
 data/urfd/
 data/videos/*
 !data/videos/.gitkeep
+data/labels.csv
 *.mp4
 *.avi
 *.mov
@@ -24,11 +51,19 @@ data/features/
 data/windows.csv
 data/windows_meta.json
 
+# Presentation generator scripts (unrelated to the detector)
+scripts/deck_*.py
+scripts/pptx_theme.py
+scripts/make_presentations.py
+scripts/prepare_presentation_assets.py
+
+# Generated presentations (rebuild with scripts/make_presentations.py
+# and scripts/prepare_presentation_assets.py)
+presentation/
+presentation_assets/
+
 # Downloaded / trained models (regenerate with src/download_model.py and src/train.py)
 models/
-
-# Streamlit
-.streamlit/secrets.toml
 
 # Cached pose landmarks for evaluation
 data/pose_cache/
